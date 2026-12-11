@@ -1,5 +1,5 @@
 
-from collections import Counter                                                    
+from collections import Counter, defaultdict                                       
 from pathlib import Path
 import re
 from nltk.tokenize import TweetTokenizer
@@ -30,13 +30,45 @@ def patterns(pair):                                                             
         for w in set(pair[0]) & set(pair[1]) if w.isalpha()
     }
 
-def shorten(tokens):                                                                # Shorten literary responses
-    if len(tokens) <= 7:
-        return tokens[:-1] + (".",) if tokens[-1:] == (",",) else tokens
-    for i in range(6, 0, -1):
-        if tokens[i] in (",", ".", "!", "?", ";", ":"):
-            return tokens[:i] + (".",)
+def related(prompt, reply):
+    stop = {"i", "you", "he", "she", "we", "they", "it",
+            "a", "the", "is", "are", "am", "do", "does",
+            "what", "where", "when", "how", "yes", "no"}
+
+    p = {w for w in prompt if w.isalpha() and w not in stop}
+    r = {w for w in reply if w.isalpha() and w not in stop}
+
+    return bool(p & r)
+
+def shorten(tokens, minimum, maximum):                                               # Keep complete literary sentences
+    abbreviations = {
+        "mr", "mrs", "ms", "dr", "prof", "jr", "sr", "rev", "gen",
+        "col", "capt", "lt", "sgt", "st", "mt"
+    }
+
+    for i, token in enumerate(tokens):
+        if token not in (".", "!", "?"):
+            continue
+        if token == "." and i > 0 and tokens[i - 1].lower() in abbreviations:
+            continue
+        if i >= minimum or (i == len(tokens) - 1 and len(tokens) <= maximum):
+            return tokens[:i + 1] if i + 1 <= maximum else ()
+
     return ()
+
+def question(line):
+    return bool(line and "?" in line[-1])
+
+def dialogue_pairs(lines):
+    shifted = {
+        i for i in range(1, len(lines) - 1, 2)
+        if question(lines[i]) and not question(lines[i + 1])
+        and (not question(lines[i - 1]) or len(lines[i]) > 7)
+    }
+    for i in range(len(lines) - 1):
+        original = i % 2 == 0 and i - 1 not in shifted and i + 1 not in shifted
+        if original or i in shifted:
+            yield lines[i], lines[i + 1]
 
 def split_dialogues(raw_texts, ready_texts):                                        # Data preprocessing
     pairs, seen, dialogues = [], set(), []
@@ -54,18 +86,21 @@ def split_dialogues(raw_texts, ready_texts):                                    
             if quotes and (paragraph.lstrip().startswith(('“', '"'))
                            or SPEECH.search(QUOTES.sub("", paragraph))):
                 speech = " ".join(quotes).strip()
-                dialogues[-1].append(
-                    re.split(r'(?<=[.!?])\s+', speech, maxsplit=1)[0]               # Keep the first sentence
-                )
+                dialogues[-1].append(speech)                                        # Preserve speech until token checks
             else:
                 dialogues.append([])
 
     for i, dialogue in enumerate(dialogues):
         lines = [tuple(tokenize(line)) for line in dialogue if line.strip()]
 
-        for prompt, reply in zip(lines[::2], lines[1::2]):                          # Form pairs; discard an unpaired turn
-            if i >= ready_count:                                                    # Shorten only literary responses
-                reply = shorten(reply)
+        for prompt, reply in (dialogue_pairs(lines) if i < ready_count
+                              else zip(lines[::2], lines[1::2])):                          # Form pairs; discard an unpaired turn
+            if i >= ready_count:                                                    # Shorten only literary dialogues
+                prompt = shorten(prompt, 14, 16)
+                reply = shorten(reply, 6, 7)
+
+                if not related(prompt, reply):
+                    continue
 
             pair = (prompt, reply)
 
@@ -76,43 +111,41 @@ def split_dialogues(raw_texts, ready_texts):                                    
                 pairs.append(pair)
                 seen.add(pair)
 
-    words = [set(p + r) for p, r in pairs]
-    forms = [patterns(pair) for pair in pairs]
-    form_counts = Counter(f for fs in forms for f in fs)
-    counts = Counter(w for vocab in words for w in vocab)
-    prompts = Counter(p for p, r in pairs)
-    held = set()
+    prompt_groups = defaultdict(list)
+    counts = Counter()
+    for pair in pairs:
+        prompt_groups[pair[0]].append(pair)
+        counts.update(set(pair[0] + pair[1]))
+
+    choices = list(prompt_groups.values())
+    form_counts = Counter(f for pair in pairs for f in patterns(pair))
     groups = [[], [], []]
-    target = round(len(pairs) * 0.15)                                               # Target: 15% per holdout set
+    target = round(len(pairs) * 0.15)
 
-    for i in range(len(pairs)):                                                     # Split complete pairs
-        group = min(groups[1:], key=len)
-        if len(group) == target:
-            break
-        if prompts[pairs[i][0]] > 1:                                                # Keep repeated prompts in training
-            continue
-        if not all(counts[w] > 1 for w in words[i]):                                 # Keep every token in training
-            continue
+    for group_pairs in choices:
+        used = Counter(word for pair in group_pairs
+                       for word in set(pair[0] + pair[1]))
+        used_forms = Counter(f for pair in group_pairs for f in patterns(pair))
+        remaining_forms = form_counts - used_forms
+        held_pairs = groups[1] + groups[2] + group_pairs
+        group_index = 1 if len(groups[1]) <= len(groups[2]) else 2
+        if (len(groups[group_index]) + len(group_pairs) <= target
+                and all(counts[word] > count for word, count in used.items())
+                and all(any(remaining_forms[f] >= 2 for f in patterns(pair))
+                        for pair in held_pairs)):
+            groups[group_index].extend(group_pairs)
+            counts.subtract(used)
+            form_counts.subtract(used_forms)
+        else:
+            groups[0].extend(group_pairs)
 
-        form_counts.subtract(forms[i])
-
-        if not all(any(form_counts[f] >= 2 for f in forms[j])
-                   for j in held | {i}):                                            # At least two training pattern examples
-            form_counts.update(forms[i])
-            continue
-
-        group.append(pairs[i])
-        held.add(i)
-        counts.subtract(words[i])
-
-    groups[0] = [pair for i, pair in enumerate(pairs) if i not in held]              # Remaining pairs form the training set
     train, val, test = map(set, groups)
-    unknown = (vocabulary(val) | vocabulary(test)) - vocabulary(train)              # Check unknown tokens
-    prompt_sets = [{p for p, _ in group} for group in groups]                        # Check prompt overlap
-
+    unknown = (vocabulary(val) | vocabulary(test)) - vocabulary(train)
+    prompt_sets = [{p for p, _ in group} for group in groups]
     if (unknown or train & val or train & test or val & test
             or prompt_sets[0] & prompt_sets[1] or prompt_sets[0] & prompt_sets[2]
-            or prompt_sets[1] & prompt_sets[2] or not val or not test):
+            or prompt_sets[1] & prompt_sets[2] or not val or not test
+            or len(val) != target or len(test) != target):
         raise ValueError(f'Train: {len(train)}, Val: {len(val)}, Test: {len(test)}, Unknown: {unknown}')
 
     return groups
