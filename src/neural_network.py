@@ -1,10 +1,12 @@
-import time                                                                      
+import time                                                                       
 from copy import deepcopy                                                         
 from pathlib import Path
 import hashlib
 import torch
 from torch import nn
 from torch.nn import functional as Fun
+
+from flat_network import run_flat_models
 
 ROOT = Path(__file__).resolve().parent                                              # Project paths
 DATA = ROOT / "texttest"
@@ -199,6 +201,7 @@ def evaluate(model, data):                                                      
                              ignore_index=PAD).item()
 
 
+
 def train():                                                                        # Model training and evaluation
     CHECKPOINTS.mkdir(exist_ok=True)
     file = CHECKPOINTS / f"fractal_{SEED}.pt"
@@ -285,10 +288,28 @@ def train():                                                                    
     print("Training Loss:", tl)
     print("Validation Loss:", vl)
     print("Generalization Gap:", vl - tl)
-    print("Test Loss:", evaluate(model, data[2]))                                   # Final test evaluation
-    print("Parameters:", sum(p.numel() for p in model.parameters()))
-    print("Time:", time.perf_counter() - start)
+    test_loss = evaluate(model, data[2])
+    print("Test Loss:", test_loss)                                                  # Final test evaluation
+    parameters = sum(p.numel() for p in model.parameters())
+    print("Parameters:", parameters)
+    elapsed = time.perf_counter() - start
+    print("Time:", elapsed)
+    best_epoch = min(range(len(history)), key=lambda i: history[i][1]) + 1
+    return dict(model="Fractal", epochs=len(history), best_epoch=best_epoch,
+                train_loss=tl, val_loss=vl, test_loss=test_loss,
+                parameters=parameters, seconds=elapsed)
+
+
+def print_comparison(results):
+    print("\nModel comparison")
+    print(f"{'Model':<21} {'Epoch':>5} {'Train':>9} {'Validation':>11} {'Gap':>9} {'Test':>9} {'Parameters':>11} {'Run (s)':>9}")
+    for r in results:
+        print(f"{r['model']:<21} {r['best_epoch']:5d} {r['train_loss']:9.4f} "
+              f"{r['val_loss']:11.4f} {r['val_loss'] - r['train_loss']:9.4f} "
+              f"{r['test_loss']:9.4f} {r['parameters']:11d} {r['seconds']:9.2f}")
 
 
 if __name__ == "__main__":
-    train()
+    fractal_result = train()
+    flat_results = run_flat_models()
+    print_comparison([fractal_result, *flat_results])
