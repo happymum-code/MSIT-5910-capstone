@@ -1,7 +1,7 @@
-
 from collections import Counter, defaultdict                                       
 from pathlib import Path
 import re
+from random import Random
 from nltk.tokenize import TweetTokenizer
 
 ROOT = Path(__file__).resolve().parent                                              # Project paths
@@ -30,7 +30,7 @@ def patterns(pair):                                                             
         for w in set(pair[0]) & set(pair[1]) if w.isalpha()
     }
 
-def related(prompt, reply):
+def related(prompt, reply):                                                         # Find similar words
     stop = {"i", "you", "he", "she", "we", "they", "it",
             "a", "the", "is", "are", "am", "do", "does",
             "what", "where", "when", "how", "yes", "no"}
@@ -43,7 +43,9 @@ def related(prompt, reply):
 def shorten(tokens, minimum, maximum):                                               # Keep complete literary sentences
     abbreviations = {
         "mr", "mrs", "ms", "dr", "prof", "jr", "sr", "rev", "gen",
-        "col", "capt", "lt", "sgt", "st", "mt"
+        "col", "capt", "lt", "sgt", "st", "mt", "no", "nos", "vol",
+        "fig", "dept", "gov", "sen", "hon", "maj", "adm", "ave",
+        "blvd", "rd", "inc", "ltd", "co", "etc"
     }
 
     for i, token in enumerate(tokens):
@@ -94,8 +96,8 @@ def split_dialogues(raw_texts, ready_texts):                                    
         lines = [tuple(tokenize(line)) for line in dialogue if line.strip()]
 
         for prompt, reply in (dialogue_pairs(lines) if i < ready_count
-                              else zip(lines[::2], lines[1::2])):                          # Form pairs; discard an unpaired turn
-            if i >= ready_count:                                                    # Shorten only literary dialogues
+                              else zip(lines[::2], lines[1::2])):                    # Form pairs; discard an unpaired turn
+            if i >= ready_count:                                                     # Shorten only literary dialogues
                 prompt = shorten(prompt, 14, 16)
                 reply = shorten(reply, 6, 7)
 
@@ -107,37 +109,89 @@ def split_dialogues(raw_texts, ready_texts):                                    
             if len(prompt) > 16 or len(reply) > 7 or not all(pair):                  # Check sequence length
                 continue
 
-            if pair not in seen:                                                    # Remove duplicate pairs
+            if pair not in seen:                                                     # Remove duplicate pairs
                 pairs.append(pair)
                 seen.add(pair)
 
     prompt_groups = defaultdict(list)
     counts = Counter()
+    pairs = [(p, r) for p, r in pairs if p[-1] == "?" and p != r]
     for pair in pairs:
         prompt_groups[pair[0]].append(pair)
-        counts.update(set(pair[0] + pair[1]))
+        counts.update(word_roles(pair))
 
     choices = list(prompt_groups.values())
     form_counts = Counter(f for pair in pairs for f in patterns(pair))
     groups = [[], [], []]
     target = round(len(pairs) * 0.15)
 
-    for group_pairs in choices:
-        used = Counter(word for pair in group_pairs
-                       for word in set(pair[0] + pair[1]))
-        used_forms = Counter(f for pair in group_pairs for f in patterns(pair))
-        remaining_forms = form_counts - used_forms
-        held_pairs = groups[1] + groups[2] + group_pairs
-        group_index = 1 if len(groups[1]) <= len(groups[2]) else 2
-        if (len(groups[group_index]) + len(group_pairs) <= target
-                and all(counts[word] > count for word, count in used.items())
-                and all(any(remaining_forms[f] >= 2 for f in patterns(pair))
-                        for pair in held_pairs)):
-            groups[group_index].extend(group_pairs)
-            counts.subtract(used)
-            form_counts.subtract(used_forms)
-        else:
-            groups[0].extend(group_pairs)
+    def score(pair):
+        return max((form_counts[f] for f in patterns(pair)), default=0)
+
+    rows = []
+    for group_pairs in choices:                                                     # Keep one reply per question
+        pair = max(group_pairs, key=score)
+        rows.append(pair)
+        for other in group_pairs:
+            if other != pair:
+                counts.subtract(word_roles(other))
+
+    forms = Counter(f for pair in rows for f in patterns(pair))                     # Group questions 
+    families = defaultdict(list)
+    for pair in rows:
+        form = max(sorted(patterns(pair), key=repr), key=forms.get, default=None)
+        if forms[form] >= 3 and len(prompt_groups[pair[0]]) == 1:
+            families[form].append(pair)
+
+    rng = Random(42)
+    queue = []
+    for form, family in families.items():
+        rng.shuffle(family)
+        for i, pair in enumerate(family):
+            queue.append(((i + rng.random()) / len(family), pair, form))
+    queue.sort()
+   
+    initial_counts = counts                                                         # Recalculate the share 
+    tried = set()
+    while target not in tried:
+        tried.add(target)
+        counts = initial_counts.copy()
+        form_counts = forms.copy()
+        balance = Counter()
+
+        for _, pair, form in queue:                                                 # Balance each pattern between validation and test
+            if len(groups[1]) + len(groups[2]) == 2 * target:
+                break
+            used = word_roles(pair)
+            used_forms = patterns(pair)
+            protected = {form} | (used_forms & balance.keys())
+
+            group_index = 1 if len(groups[1]) <= len(groups[2]) else 2
+            if balance[form] < 0 and len(groups[1]) < target:
+                group_index = 1
+            elif balance[form] > 0 and len(groups[2]) < target:
+                group_index = 2
+
+            if (len(groups[group_index]) < target
+                    and all(counts[word] > 1 for word in used)
+                    and all(form_counts[f] >= 3 for f in protected)):
+                groups[group_index].append(pair)
+                counts.subtract(used)
+                form_counts.subtract(used_forms)
+                balance[form] += 1 if group_index == 1 else -1
+
+        held_pairs = set(groups[1] + groups[2])
+        groups[0] = [pair for pair in rows if pair not in held_pairs]
+        extra = augment(groups[0], prompt_groups)
+        groups[0].extend(extra)
+        size = round((len(rows) + len(extra)) * 0.15)
+        if size == target:
+            break
+        target = size
+        groups[1].clear()
+        groups[2].clear()
+    else:
+        raise ValueError("Cannot reach a stable 15% split")
 
     train, val, test = map(set, groups)
     unknown = (vocabulary(val) | vocabulary(test)) - vocabulary(train)
@@ -148,6 +202,7 @@ def split_dialogues(raw_texts, ready_texts):                                    
             or len(val) != target or len(test) != target):
         raise ValueError(f'Train: {len(train)}, Val: {len(val)}, Test: {len(test)}, Unknown: {unknown}')
 
+    check_split(groups)
     return groups
 
 
@@ -177,6 +232,67 @@ def print_split(groups):                                                        
 
     if any(len(g) != round(total * .15) for g in groups[1:]):
         print('Warning: target split proportions cannot be reached by this selection.')
+
+
+def word_groups(pairs):                                                               # Collect words groups
+    groups = defaultdict(set)
+    for pair in pairs:
+        for side, line in enumerate(pair):
+            for left, word, right in zip(line, line[1:], line[2:]):
+                if word.isalpha():
+                    groups[side, left, right].add(word)
+    return groups
+
+def by_pattern(pairs):
+    groups = defaultdict(list)
+    for i, pair in enumerate(pairs):
+        for form in patterns(pair):
+            groups[form].append(i)
+    return groups
+
+def word_roles(pair):
+    return {(0, w) for w in pair[0]} | {(1, w) for w in pair[1]}
+
+def fill(form, word):
+    return tuple(tuple(word if t is None else t for t in line) for line in form)
+
+def augment(train, forbidden):
+    groups = word_groups(train)
+    choices = defaultdict(list)
+    for (p, r), indices in by_pattern(train).items():
+        if p.count(None) != 1 or r.count(None) != 1:
+            continue
+        i, j = p.index(None), r.index(None)
+        if not 0 < i < len(p) - 1 or not 0 < j < len(r) - 1:
+            continue
+        if question(r):
+            continue
+        words = groups[0, p[i - 1], p[i + 1]] & groups[1, r[j - 1], r[j + 1]]
+        for word in words - set(p + r):
+            prompt, reply = fill((p, r), word)
+            if prompt not in forbidden:
+                choices[prompt].append((len(indices), reply))
+    extra = [(p, max(choices[p])[1]) for p in sorted(choices)]
+    return Random(43).sample(extra, len(extra))
+
+def check_split(groups):
+    target = round(sum(map(len, groups)) * 0.15)
+    train, val, test = map(set, groups)
+    if not val or not test or len(val) != target or len(test) != target:
+        raise ValueError("Unexpected split sizes")
+
+    rows = [pair for group in groups for pair in group]
+    if len({p for p, r in rows}) != len(rows):
+        raise ValueError('Repeated question')
+    counts = Counter(f for pair in train for f in patterns(pair))
+    known = {k for pair in train for k in word_roles(pair)}
+    for p, r in rows:
+        if not 0 < len(p) <= 16 or not 0 < len(r) <= 7 or p[-1] != "?":
+            raise ValueError("Invalid question or answer")
+    for pair in val | test:
+        if word_roles(pair) - known or not any(counts[f] >= 2 for f in patterns(pair)):
+            raise ValueError(f"Unknown word or pattern in {pair}")
+    return groups
 
 
 if __name__ == "__main__":
