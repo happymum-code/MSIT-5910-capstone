@@ -1,5 +1,6 @@
-import time                                                                       
-from copy import deepcopy                                                         
+import math
+import time                                                                      
+from copy import deepcopy                                                       
 from pathlib import Path
 import hashlib
 import torch
@@ -15,12 +16,13 @@ CHECKPOINTS = ROOT / "Checkpoints_dynamic"
 INPUT_LEN, OUTPUT_LEN = 16, 8                                                       # Input and output sequence lengths
 HIDDEN, BATCH_SIZE = 64, 48                                                         # Hidden size and batch size
 LR, EPOCHS = 0.003, 100                                                             # Learning rate and number of epochs
-TRAIN_THRESHOLD = 0.1                                                               # Local and token error threshold
+UNCONFIRMED = 0.5                                                                  # Neutral weight before confirmation
+TRAIN_THRESHOLD = 0.1                                                               # Local connection threshold
 SEED = 17                                                                           # Random seed
 PAD, BOS, EOS, UNK = range(4)                                                       # Special tokens
 torch.set_num_threads(4)
 
- 
+
 class FractalNetwork(nn.Module):                                                    # Neural network architecture
     def __init__(self, V):                                                          # Model components
         super().__init__()
@@ -36,16 +38,16 @@ class FractalNetwork(nn.Module):                                                
     def combine(self, a, b, w):                                                     # Shared recursive composition
         return self.compose(torch.cat((a, w * b), dim=-1))
 
-    def edge_weights(self, keys, ref, trial, used):                                 # Retrieve connection weights
+    def edge_weights(self, keys, ref, trial):                                       # Retrieve connection weights
         if trial is not None:
             for key in keys:
                 if key is not None and key not in self.links:
                     trial[key] = None
         return ref.new_tensor(
-            [self.links.get(k, 0.0) for k in keys]
+            [self.links.get(k, UNCONFIRMED) if k is not None else 0.0 for k in keys]
         ).unsqueeze(-1)
 
-    def encode(self, x, trial, used):                                               # Recursive fractal encoder
+    def encode(self, x, trial):                                                     # Recursive fractal encoder
         h = self.emb(x)
         mask = x.ne(PAD).unsqueeze(-1)
         blocks = [[(t,) if t != PAD else () for t in row]
@@ -59,7 +61,7 @@ class FractalNetwork(nn.Module):                                                
                     for row in blocks
                     for p, q in zip(row[::2], row[1::2])]
 
-            w = self.edge_weights(keys, h, trial, used)
+            w = self.edge_weights(keys, h, trial)
             h = torch.where(ma & mb,
                 self.combine(a, b, w.reshape(*a.shape[:2], 1)),
                 a * ma + b * mb)
@@ -70,12 +72,12 @@ class FractalNetwork(nn.Module):                                                
 
         return h[:, 0]                                                              # Final input representation
 
-    def forward(self, x, y, trial=None, used=None):                                 # Response prediction
+    def forward(self, x, y, trial=None):                                            # Response prediction
         tokens = self.emb(x) + self.position(torch.arange(x.size(1), device=x.device))
         padding = x.eq(PAD)
         context = tokens + self.attention(tokens, tokens, tokens,
                     key_padding_mask=padding, need_weights=False)[0]
-        h = self.encode(x, trial, used)
+        h = self.encode(x, trial)
         prev = Fun.pad(y[:, :-1], (1, 0), value=BOS)                                # Previous tokens with start token
         prefixes, states, copying = prev.tolist(), [], []
 
@@ -90,7 +92,7 @@ class FractalNetwork(nn.Module):                                                
                         trial[key] = None
 
             b = self.emb(prev[:, j])
-            h = self.combine(h, b, self.edge_weights(keys, b, trial, used))
+            h = self.combine(h, b, self.edge_weights(keys, b, trial))
 
             attention, weights = self.attention(                                    # Attend to input context
                 h[:, None], context, context,
@@ -170,18 +172,14 @@ class FractalNetwork(nn.Module):                                                
         self.links = deepcopy(state)
 
 
-
-
-
-
-def load_data(old_words=None):                                                      # Vocabulary and numerical token IDs
+def load_data():                                                                    # Vocabulary and numerical token IDs
     texts = [(DATA / name).read_text(encoding="utf-8")
              for name in ("train.txt", "validation.txt", "test.txt")]
     groups = [[tuple(line.split() for line in b.splitlines())
                for b in text.strip().split("\n\n")] for text in texts]
-    words = old_words or ["<pad>", "<bos>", "<eos>", "<unk>"]                       # Preserve existing token IDs
+    words = ["<pad>", "<bos>", "<eos>", "<unk>"]
     words = words + sorted(
-    {w for p, r in groups[0] for w in p + r} - set(words))
+        {w for p, r in groups[0] for w in p + r} - set(words))
     vocab = {w: i for i, w in enumerate(words)}                                     # Map tokens to IDs
     data = []
     for pairs in groups:                                                            # Prepare input and target tensors
@@ -201,38 +199,28 @@ def evaluate(model, data):                                                      
                              ignore_index=PAD).item()
 
 
+def learning_rate(epoch):                                                           # Adjust the learning rate
+    fraction = epoch / max(EPOCHS - 1, 1)
+    return LR * (0.05 + 0.95 * (1 + math.cos(math.pi * fraction)) / 2)
+
 
 def train():                                                                        # Model training and evaluation
     CHECKPOINTS.mkdir(exist_ok=True)
     file = CHECKPOINTS / f"fractal_{SEED}.pt"
     saved = torch.load(file, weights_only=True) if file.exists() else None
 
-    data, words, data_hash = load_data(saved["words"] if saved else None)
+    data, words, data_hash = load_data()
     torch.manual_seed(SEED)
     model = FractalNetwork(len(words))
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=0)              # Optimizer without weight decay
 
     history, best, best_val = [], None, float("inf")
-    hard = torch.empty(0, dtype=torch.long)
 
     if saved:                                                                       # Resume training from a checkpoint
-        state = saved["last_weights"]
-        n = len(saved["words"])
-        state["emb.weight"] = torch.cat(
-            (state["emb.weight"], model.emb.weight.detach()[n:]))
-        model.load_state_dict(state)
+        model.load_state_dict(saved["last_weights"])
         opt.load_state_dict(saved["optimizer"])
-
-        if len(words) > n:
-            for k in ("exp_avg", "exp_avg_sq"):
-                if k in opt.state[model.emb.weight]:
-                    opt.state[model.emb.weight][k] = Fun.pad(
-                        opt.state[model.emb.weight][k],
-                        (0, 0, 0, len(words) - n))
-
-        if saved["data_hash"] == data_hash:                                         # Restore history for unchanged data
-            history, best = saved["history"], saved["weights"]
-            hard, best_val = saved["hard"], saved["best_val"]
+        history, best = saved["history"], saved["weights"]
+        best_val = saved["best_val"]
 
     x, y = data[0]
 
@@ -249,29 +237,25 @@ def train():                                                                    
     start = time.perf_counter()                                                     # Measure elapsed training time
     print(f"{'Epoch':>6} {'Train':>10} {'Validation':>12} {'Gap':>10} {'Links':>10}")
 
-    for epoch in range(len(history), len(history) + EPOCHS):                        # Training loop
+    for epoch in range(len(history), EPOCHS):                                       # Training loop
         model.train()
-        order = torch.cat((torch.randperm(len(x), generator=torch.Generator()
-                           .manual_seed(SEED + epoch)), hard))
-        order = order[torch.randperm(len(order), generator=torch.Generator().manual_seed(SEED + epoch))]  # Distribute difficult examples across batches
-        hard = []
+        lr = learning_rate(epoch)
+        for group in opt.param_groups:
+            group["lr"] = lr
 
+        generator = torch.Generator().manual_seed(SEED + epoch)                     # Shuffle training pairs and form batches
+        order = torch.randperm(len(x), generator=generator)
         for idx in order.split(BATCH_SIZE):                                         # Train in batches
             opt.zero_grad()
             trial = {}
-            used = [set() for _ in idx]
-            scores, states = model(x[idx], y[idx], trial, used)
-            errors = Fun.cross_entropy(scores.transpose(1, 2), y[idx],
-                                       ignore_index=PAD, reduction="none")
-            loss = errors.sum() / y[idx].ne(PAD).sum()                              # Mean prediction error
-
+            scores, _ = model(x[idx], y[idx], trial=trial)
             local_loss = model.observe(trial, known)                                # Local connection error
+            loss = Fun.cross_entropy(scores.transpose(1, 2), y[idx],
+                                     ignore_index=PAD)                              # Mean prediction error
             (loss + local_loss).backward()
-
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             opt.step()                                                              # Update trainable parameters
-            hard.append(idx[(errors.detach() > TRAIN_THRESHOLD).any(1)])            # Examples for additional training
 
-        hard = torch.cat(hard).unique()
         tl, vl = evaluate(model, data[0]), evaluate(model, data[1])                 # Training and validation loss
         history.append([tl, vl])
         print(f"{epoch+1:6d} {tl:10.4f} {vl:12.4f} {vl-tl:10.4f} {len(model.links):10d}")
@@ -279,12 +263,15 @@ def train():                                                                    
         if vl < best_val:                                                           # Select lowest validation loss
             best_val, best = vl, deepcopy(model.state_dict())
 
-        torch.save(dict(last_weights=model.state_dict(), weights=best,              # Save latest and selected model states
-                        optimizer=opt.state_dict(), words=words, history=history,
-                        hard=hard, best_val=best_val, data_hash=data_hash), file)
+        checkpoint = dict(last_weights=model.state_dict(), weights=best,            # Save latest and selected model states
+                          optimizer=opt.state_dict(), words=words, history=history,
+                          best_val=best_val, data_hash=data_hash )
+        torch.save(checkpoint, file)
 
     model.load_state_dict(best)                                                     # Restore selected model
     tl, vl = evaluate(model, data[0]), evaluate(model, data[1])                     # Training and validation loss
+    best_epoch = min(range(len(history)), key=lambda i: history[i][1]) + 1
+    print("Best epoch:", best_epoch)
     print("Training Loss:", tl)
     print("Validation Loss:", vl)
     print("Generalization Gap:", vl - tl)
@@ -294,10 +281,9 @@ def train():                                                                    
     print("Parameters:", parameters)
     elapsed = time.perf_counter() - start
     print("Time:", elapsed)
-    best_epoch = min(range(len(history)), key=lambda i: history[i][1]) + 1
-    return dict(model="Fractal", epochs=len(history), best_epoch=best_epoch,
-                train_loss=tl, val_loss=vl, test_loss=test_loss,
-                parameters=parameters, seconds=elapsed)
+    return dict(model="Fractal", seed=SEED, epochs=len(history), best_epoch=best_epoch,
+                history=history, train_loss=tl, val_loss=vl,
+                test_loss=test_loss, parameters=parameters, seconds=elapsed)
 
 
 def print_comparison(results):
@@ -312,4 +298,7 @@ def print_comparison(results):
 if __name__ == "__main__":
     fractal_result = train()
     flat_results = run_flat_models()
-    print_comparison([fractal_result, *flat_results])
+    results = [fractal_result, *flat_results]
+    print_comparison(results)
+    torch.save(results, ROOT / "results.pt")                                        # Save training results  
+   
