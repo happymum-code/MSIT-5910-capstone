@@ -9,19 +9,21 @@ def plot_results(results):                                                      
 
     colors = {
         "Fractal": "tab:blue",
+        "Fractal (no dynamic)": "tab:purple",
+        "FractalNet-inspired": "tab:red",
         "Flat": "gray",
         "Flat + Dropout": "tab:orange",
         "Flat + Weight Decay": "tab:green"
     }
 
-    plt.figure(figsize=(10, 7))
+    plt.figure(figsize=(15, 7))
 
     for i, result in enumerate(results, 1):
         train_loss, val_loss = zip(*result["history"])
         epochs = range(1, len(train_loss) + 1)
         color = colors[result["model"]]
 
-        plt.subplot(2, 2, i)
+        plt.subplot(2, 3, i)
         plt.plot(epochs, train_loss, color=color, label='Training loss')
         plt.plot(epochs, val_loss, color=color, linestyle='--', label='Validation loss')
         plt.xlabel('Epoch')
