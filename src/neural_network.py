@@ -16,8 +16,10 @@ CHECKPOINTS = ROOT / "Checkpoints_dynamic"
 INPUT_LEN, OUTPUT_LEN = 16, 8                                                       # Input and output sequence lengths
 HIDDEN, BATCH_SIZE = 64, 48                                                         # Hidden size and batch size
 LR, EPOCHS = 0.003, 100                                                             # Learning rate and number of epochs
-UNCONFIRMED = 0.5                                                                  # Neutral weight before confirmation
+UNCONFIRMED = 0.5                                                                   # Neutral weight before confirmation
 TRAIN_THRESHOLD = 0.1                                                               # Local connection threshold
+USE_DYNAMIC_WEIGHTS = True                                                          # Use dynamic connection weights
+USE_PARALLEL = False                                                                # Use parallel branches
 SEED = 17                                                                           # Random seed
 PAD, BOS, EOS, UNK = range(4)                                                       # Special tokens
 torch.set_num_threads(4)
@@ -36,6 +38,8 @@ class FractalNetwork(nn.Module):                                                
         self.links = {}                                                             # Confirmed connection records
 
     def combine(self, a, b, w):                                                     # Shared recursive composition
+        if not USE_DYNAMIC_WEIGHTS:
+            return self.compose(torch.cat((a, b), dim=-1))
         return self.compose(torch.cat((a, w * b), dim=-1))
 
     def edge_weights(self, keys, ref, trial):                                       # Retrieve connection weights
@@ -61,10 +65,14 @@ class FractalNetwork(nn.Module):                                                
                     for row in blocks
                     for p, q in zip(row[::2], row[1::2])]
 
-            w = self.edge_weights(keys, h, trial)
-            h = torch.where(ma & mb,
-                self.combine(a, b, w.reshape(*a.shape[:2], 1)),
-                a * ma + b * mb)
+            w = None
+            if USE_DYNAMIC_WEIGHTS:
+                w = self.edge_weights(keys, h, trial).reshape(*a.shape[:2], 1)
+            combined = self.combine(a, b, w)
+            if USE_PARALLEL:
+                deep = self.combine(self.local(a).tanh(), self.local(b).tanh(), w)
+                combined = (combined + deep) / 2
+            h = torch.where(ma & mb, combined, a * ma + b * mb)
 
             mask = ma | mb
             blocks = [[p + q for p, q in zip(row[::2], row[1::2])]
@@ -92,7 +100,8 @@ class FractalNetwork(nn.Module):                                                
                         trial[key] = None
 
             b = self.emb(prev[:, j])
-            h = self.combine(h, b, self.edge_weights(keys, b, trial))
+            w = self.edge_weights(keys, b, trial) if USE_DYNAMIC_WEIGHTS else None
+            h = self.combine(h, b, w)
 
             attention, weights = self.attention(                                    # Attend to input context
                 h[:, None], context, context,
@@ -105,12 +114,13 @@ class FractalNetwork(nn.Module):                                                
         states = torch.stack(states, 1)
         scores = Fun.linear(states, self.emb.weight) / HIDDEN ** 0.5
 
-        parts = [tuple(p[:j+1]) for p in prefixes
-                 for j in range(y.size(1))]
+        if USE_DYNAMIC_WEIGHTS:
+            parts = [tuple(p[:j+1]) for p in prefixes
+                     for j in range(y.size(1))]
 
-        with torch.no_grad():
-            h = self.local(self.represent(parts))
-            local = Fun.linear(h, self.emb.weight) / HIDDEN ** 0.5
+            with torch.no_grad():
+                h = self.local(self.represent(parts))
+                local = Fun.linear(h, self.emb.weight) / HIDDEN ** 0.5
 
         copy = torch.zeros_like(scores).scatter_add(                                # Copy input token probabilities
             2, x[:, None, :].expand(-1, y.size(1), -1),
@@ -118,7 +128,8 @@ class FractalNetwork(nn.Module):                                                
 
         gate = self.copy_gate(states).sigmoid()                                     # Balance generation and copying
         probs = gate * scores.softmax(-1) + (1 - gate) * copy
-
+        if not USE_DYNAMIC_WEIGHTS:
+            return probs.clamp_min(1e-12).log(), states
         return probs.clamp_min(1e-12).log() + \
                Fun.logsigmoid(local.reshape_as(scores)), states
 
@@ -205,8 +216,9 @@ def learning_rate(epoch):                                                       
 
 
 def train():                                                                        # Model training and evaluation
-    CHECKPOINTS.mkdir(exist_ok=True)
-    file = CHECKPOINTS / f"fractal_{SEED}.pt"
+    folder = CHECKPOINTS if USE_DYNAMIC_WEIGHTS else ROOT / "Checkpoints_without_dynamic"
+    name = "fractal_parallel" if USE_PARALLEL else "fractal"
+    file = folder / f"{name}_{SEED}.pt"
     saved = torch.load(file, weights_only=True) if file.exists() else None
 
     data, words, data_hash = load_data()
@@ -247,9 +259,9 @@ def train():                                                                    
         order = torch.randperm(len(x), generator=generator)
         for idx in order.split(BATCH_SIZE):                                         # Train in batches
             opt.zero_grad()
-            trial = {}
+            trial = {} if USE_DYNAMIC_WEIGHTS else None
             scores, _ = model(x[idx], y[idx], trial=trial)
-            local_loss = model.observe(trial, known)                                # Local connection error
+            local_loss = model.observe(trial, known) if USE_DYNAMIC_WEIGHTS else 0.0  # Local connection error
             loss = Fun.cross_entropy(scores.transpose(1, 2), y[idx],
                                      ignore_index=PAD)                              # Mean prediction error
             (loss + local_loss).backward()
@@ -297,8 +309,17 @@ def print_comparison(results):
 
 if __name__ == "__main__":
     fractal_result = train()
+
+    USE_DYNAMIC_WEIGHTS = False
+    fixed_result = train()
+    fixed_result["model"] = "Fractal (no dynamic)"
+
+    USE_PARALLEL = True
+    parallel_result = train()
+    parallel_result["model"] = "FractalNet-inspired"
+
     flat_results = run_flat_models()
-    results = [fractal_result, *flat_results]
+    results = [fractal_result, fixed_result, parallel_result, *flat_results]
     print_comparison(results)
-    torch.save(results, ROOT / "results.pt")                                        # Save training results  
+    torch.save(results, ROOT / "results.pt")                  # Save training results  
    
