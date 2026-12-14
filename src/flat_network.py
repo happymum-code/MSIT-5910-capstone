@@ -1,4 +1,4 @@
-
+import math
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -17,7 +17,7 @@ HIDDEN, BATCH_SIZE = 64, 48                                                     
 LR, EPOCHS = 0.003, 100                                                             # Learning rate and number of epochs
 DROPOUT, WEIGHT_DECAY = 0.2, 0.05                                                   # Regularization settings
 SEED = 17                                                                           # Random seed
-PAD, BOS, EOS = range(3)                                                            # Padding, start and end token IDs
+PAD, BOS, EOS, UNK = range(4)                                                       # Padding, start and end token IDs
 
 VARIANTS = {                                                                        # Training settings for each flat model
     "Flat": {},
@@ -75,23 +75,33 @@ def evaluate(model, data):                                                      
     model.eval()
     return token_loss(model, *data).item()
 
+def learning_rate(epoch):                                                           # Adjust the learning rate
+    fraction = epoch / max(EPOCHS - 1, 1)
+    return LR * (0.05 + 0.95 * (1 + math.cos(math.pi * fraction)) / 2)
 
 def train_flat(data, words, name, dropout=0.0, weight_decay=0.0):                  # Train and evaluate one flat model
     torch.manual_seed(SEED)
     model = make_flat(len(words), dropout)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=weight_decay)  # Optimizer with weight decay
     best_val, best_weights, best_epoch = float("inf"), None, 0
+    history = []  # Store training and validation loss per epoch
     start = time.perf_counter()
 
     for epoch in range(EPOCHS):                                                     # Training loop
         model.train()
+        lr = learning_rate(epoch)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
         for x, y in zip(data[0][0].split(BATCH_SIZE), data[0][1].split(BATCH_SIZE)):
             optimizer.zero_grad()
             loss = token_loss(model, x, y)
             loss.backward()
             optimizer.step()
 
-        val_loss = evaluate(model, data[1])                                         # Validation loss
+
+        val_loss = evaluate(model, data[1])                                          # Validation loss
+        history.append([evaluate(model, data[0]), val_loss])                                         
         if val_loss < best_val:                                                      # Select lowest validation loss
             best_val = val_loss
             best_weights = deepcopy(model.state_dict())
@@ -101,7 +111,7 @@ def train_flat(data, words, name, dropout=0.0, weight_decay=0.0):               
     CHECKPOINTS.mkdir(exist_ok=True)
     filename = name.lower().replace(" + ", "_").replace(" ", "_")
     torch.save(model.state_dict(), CHECKPOINTS / f"{filename}_{SEED}.pt")          # Save selected model weights
-    return dict(model=name, epochs=EPOCHS, best_epoch=best_epoch,
+    return dict(model=name, epochs=EPOCHS, best_epoch=best_epoch, history=history,
                 train_loss=evaluate(model, data[0]), val_loss=evaluate(model, data[1]),
                 test_loss=evaluate(model, data[2]),
                 parameters=sum(p.numel() for p in model.parameters()),
