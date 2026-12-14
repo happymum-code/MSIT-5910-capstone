@@ -12,7 +12,7 @@ DATA = ROOT / "texttest"
 CHECKPOINTS = ROOT / "Checkpoints_flat"
 
 INPUT_LEN, OUTPUT_LEN = 16, 8                                                       # Input and output sequence lengths
-EMBED_DIM = 14                                                                      # Token embedding size
+EMBED_DIM = 64                                                                      # Token embedding size
 HIDDEN, BATCH_SIZE = 64, 48                                                         # Hidden size and batch size
 LR, EPOCHS = 0.003, 100                                                             # Learning rate and number of epochs
 DROPOUT, WEIGHT_DECAY = 0.2, 0.05                                                   # Regularization settings
@@ -93,7 +93,11 @@ def train_flat(data, words, name, dropout=0.0, weight_decay=0.0):               
         for group in optimizer.param_groups:
             group["lr"] = lr
 
-        for x, y in zip(data[0][0].split(BATCH_SIZE), data[0][1].split(BATCH_SIZE)):
+        generator = torch.Generator().manual_seed(SEED + epoch)
+        order = torch.randperm(len(data[0][0]), generator=generator)
+
+        for idx in order.split(BATCH_SIZE):
+            x, y = data[0][0][idx], data[0][1][idx]
             optimizer.zero_grad()
             loss = token_loss(model, x, y)
             loss.backward()
