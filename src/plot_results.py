@@ -8,13 +8,13 @@ def plot_results(results):                                                      
     import matplotlib.pyplot as plt
 
     colors = {
-        "Fractal": "tab:blue",
-        "Fractal (no dynamic)": "tab:purple",
-        "FractalNet-inspired": "tab:red",
-        "Flat": "gray",
-        "Flat + Dropout": "tab:orange",
-        "Flat + Weight Decay": "tab:green"
-    }
+    "Fractal": "tab:blue",
+    "Fractal (no dynamic)": "tab:purple",
+    "FractalNet-inspired": "tab:red",
+    "Flat": "gray",
+    "Flat + Dropout": "tab:orange",
+    "Flat + Weight Decay": "tab:green"
+}
 
     plt.figure(figsize=(15, 7))
 
@@ -36,17 +36,19 @@ def plot_results(results):                                                      
     n = min(result["epochs"] for result in results)                                 # Compare the gap over the same epochs
     epochs = range(1, n + 1)
 
-    plt.figure()
+    plt.figure(figsize=(8, 4))
 
     for result in results:
         gap = [vl - tl for tl, vl in result["history"][:n]]
         plt.plot(epochs, gap, color=colors[result["model"]], label=result["model"])
 
+    
     plt.plot([1, n], [0, 0], linestyle='--', color='lightgray')
     plt.xlabel('Epoch')
     plt.ylabel('Validation loss - Training loss')
     plt.title('Generalization Gap')
-    plt.legend()
+    plt.legend(loc='center left', bbox_to_anchor=(1.02, 0.5), fontsize=9)
+    plt.subplots_adjust(left=0.1, right=0.72)
     plt.show()
 
 if __name__ == "__main__":
