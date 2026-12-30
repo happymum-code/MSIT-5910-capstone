@@ -37,4 +37,5 @@ def test_chat(monkeypatch, capsys):                              # Test text gen
     inputs = iter(["hello", "/quit"])
     monkeypatch.setattr("builtins.input", lambda _: next(inputs))
     chat()
-    assert "Fractal:" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert any(line[8:].strip() for line in output.splitlines() if line.startswith("Fractal:"))
